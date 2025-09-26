@@ -1,0 +1,460 @@
+<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>WebAR - Model Atom (Markerless) Preview</title>
+<style>
+  html,body{height:100%;margin:0;font-family:Arial,Helvetica,sans-serif;overflow:hidden}
+  #ui{position:absolute;left:12px;top:12px;z-index:20;background:rgba(255,255,255,0.95);padding:10px;border-radius:8px;box-shadow:0 2px 8px rgba(0,0,0,0.2);width:300px}
+  label{display:block;font-size:13px;margin-top:8px}
+  select,input[type=range]{width:100%}
+  .btn{padding:6px 10px;border-radius:6px;border:1px solid #888;background:#eee;cursor:pointer;margin-right:6px}
+  #startAR{background:#1976d2;color:white;border:none}
+  #help{position:absolute;right:12px;bottom:12px;z-index:20;background:rgba(0,0,0,0.5);color:white;padding:8px;border-radius:8px;font-size:13px}
+</style>
+</head>
+<body>
+  <div id="ui">
+    <strong>Atom AR — Markerless & Preview</strong>
+    <div style="margin-top:8px;">
+      <button id="startAR" class="btn">Mulai AR (Hit Test)</button>
+      <button id="reset" class="btn">Reset Semua</button>
+    </div>
+
+    <label>Jenis Atom:
+      <select id="atomType">
+        <option value="H">H (Hydrogen)</option>
+        <option value="He">He (Helium)</option>
+        <option value="Li">Li (Lithium)</option>
+        <option value="Be">Be (Beryllium)</option>
+        <option value="B">B (Boron)</option>
+        <option value="C" selected>C (Carbon)</option>
+        <option value="N">N (Nitrogen)</option>
+        <option value="O">O (Oxygen)</option>
+        <option value="Ne">Ne (Neon)</option>
+        <option value="Na">Na (Sodium)</option>
+      </select>
+    </label>
+
+    <label>Skala atom: <span id="scaleLabel">1.0</span></label>
+    <input id="scaleRange" type="range" min="0.2" max="3" step="0.1" value="1">
+
+    <div style="margin-top:8px;">
+      <button id="place" class="btn">Tempatkan di Reticle / Klik</button>
+      <button id="remove" class="btn">Hapus Terpilih</button>
+    </div>
+
+    <small style="display:block;margin-top:8px">Sentuh layar di perangkat AR untuk memindahkan atom terpilih pada reticle. Di desktop klik objek untuk pilih dan drag di plane Y=0.</small>
+  </div>
+
+  <div id="help">Klik & drag untuk menggeser (desktop). Reticle muncul saat hit-test tersedia.</div>
+
+<script type="module">
+import * as THREE from 'https://cdn.jsdelivr.net/npm/three@0.153.0/build/three.module.js';
+import { OrbitControls } from 'https://cdn.jsdelivr.net/npm/three@0.153.0/examples/jsm/controls/OrbitControls.js';
+
+// ---------- SCENE SETUP ----------
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(60, innerWidth/innerHeight, 0.01, 100);
+const renderer = new THREE.WebGLRenderer({ antialias: true, alpha:true });
+renderer.setSize(innerWidth, innerHeight);
+renderer.xr = { enabled: false }; // will set to true when AR session starts
+document.body.appendChild(renderer.domElement);
+
+const hemi = new THREE.HemisphereLight(0xffffff, 0x444444, 1.2);
+scene.add(hemi);
+const dir = new THREE.DirectionalLight(0xffffff, 0.6);
+dir.position.set(1,2,1);
+scene.add(dir);
+
+// ground grid for desktop preview
+const grid = new THREE.GridHelper(4, 20, 0x222222, 0x444444);
+scene.add(grid);
+
+// orbit controls for preview
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.target.set(0, 0.1, 0);
+camera.position.set(0.8, 0.6, 1.5);
+controls.update();
+
+// reticle for hit-test
+const reticleGeom = new THREE.RingGeometry(0.06, 0.09, 32).rotateX(-Math.PI/2);
+const reticleMat = new THREE.MeshBasicMaterial({ color: 0x00ff9a });
+const reticle = new THREE.Mesh(reticleGeom, reticleMat);
+reticle.matrixAutoUpdate = false;
+reticle.visible = false;
+scene.add(reticle);
+
+// ---------- ATOM DATA (simpel) ----------
+/*
+  shellConfig: array of electrons per shell (n=1,2,3,...).
+  nucleus will be made of proton(red) and neutron(gray).
+*/
+const atomShells = {
+  H:  [1],
+  He: [2],
+  Li: [2,1],
+  Be: [2,2],
+  B:  [2,3],
+  C:  [2,4],
+  N:  [2,5],
+  O:  [2,6],
+  Ne: [2,8],
+  Na: [2,8,1]
+};
+
+// storage for atom instances
+const atoms = []; // each: { id, group, type, scale, electrons: [...] }
+
+function makeNucleus(protons, neutrons, scale=1) {
+  const group = new THREE.Group();
+  const pColor = 0xff4444; // proton warna merah
+  const nColor = 0x888888; // neutron warna abu
+  const spacing = 0.12 * scale;
+  // arrange protons+neutrons in simple cluster (sphere packing-ish)
+  const total = protons + neutrons;
+  const positions = generateClusterPositions(total, spacing);
+  let pi=0, ni=0;
+  for (let i=0;i<total;i++){
+    const isProton = (i < protons);
+    const s = new THREE.Mesh(new THREE.SphereGeometry(0.05*scale,16,12),
+      new THREE.MeshStandardMaterial({ color: isProton ? pColor : nColor })
+    );
+    s.position.copy(positions[i]);
+    group.add(s);
+  }
+  return group;
+}
+
+// generate simple cluster positions inside small sphere
+function generateClusterPositions(n, spacing){
+  const res=[];
+  const layers = Math.ceil(Math.cbrt(n));
+  let count=0;
+  for (let x= -layers; x<=layers && count<n; x++){
+    for (let y=-layers; y<=layers && count<n; y++){
+      for (let z=-layers; z<=layers && count<n; z++){
+        const pos = new THREE.Vector3(x,y,z).multiplyScalar(spacing);
+        if (pos.length() <= layers*spacing*0.9){
+          res.push(pos);
+          count++;
+          if (count>=n) break;
+        }
+      }
+    }
+  }
+  // if less, add random
+  while(res.length < n){
+    res.push(new THREE.Vector3(
+      (Math.random()-0.5)*spacing*2,
+      (Math.random()-0.5)*spacing*2,
+      (Math.random()-0.5)*spacing*2
+    ));
+  }
+  return res;
+}
+
+function makeElectronMesh(scale=1){
+  return new THREE.Mesh(
+    new THREE.SphereGeometry(0.02*scale,12,10),
+    new THREE.MeshStandardMaterial({ color: 0x00aaff, emissive: 0x002233, metalness:0.2, roughness:0.5 })
+  );
+}
+
+// create atom group given type (string) and optional scale
+function createAtom(type='C', scale=1){
+  const shells = atomShells[type] || [2,4]; // fallback
+  // count protons = atomic number approximate (use common values)
+  const atomicNumbers = {H:1,He:2,Li:3,Be:4,B:5,C:6,N:7,O:8,Ne:10,Na:11};
+  const Z = atomicNumbers[type] || 6;
+  const protons = Z;
+  const neutrons = Math.round(Z * 1.2); // rough approx
+  const atomGroup = new THREE.Group();
+
+  // nucleus
+  const nucleus = makeNucleus(protons, neutrons, scale);
+  atomGroup.add(nucleus);
+
+  // shells: place orbit rings (visual) and electrons
+  const electrons = [];
+  const baseRadius = 0.14 * scale;
+  for (let s=0; s<shells.length; s++){
+    const count = shells[s];
+    const radius = baseRadius * (s+1) * 1.4;
+    // visual ring
+    const ringGeo = new THREE.RingGeometry(radius-0.002, radius+0.002, 64).rotateX(-Math.PI/2);
+    const ringMat = new THREE.MeshBasicMaterial({ color: 0x8888aa, transparent:true, opacity:0.35, side:THREE.DoubleSide });
+    const ring = new THREE.Mesh(ringGeo, ringMat);
+    ring.position.y = 0;
+    atomGroup.add(ring);
+
+    for (let e=0;e<count;e++){
+      const electron = makeElectronMesh(scale);
+      const angle = Math.random() * Math.PI*2;
+      const phase = Math.random() * Math.PI*2;
+      const speed = 0.6 + Math.random()*1.2; // angular speed
+      // store orbital parameters
+      electron.userData.orbit = { radius, angle, phase, speed, tilt: (Math.random()-0.5)*0.6 };
+      // initial position
+      const x = Math.cos(angle+phase) * radius;
+      const z = Math.sin(angle+phase) * radius;
+      electron.position.set(x, 0, z);
+      atomGroup.add(electron);
+      electrons.push(electron);
+    }
+  }
+  // scale group overall
+  atomGroup.scale.set(scale, scale, scale);
+  return { group: atomGroup, electrons, type, scale, protons, neutrons };
+}
+
+// ---------- ATOM MANAGEMENT ----------
+let selectedAtom = null;
+
+function addAtomAt(position, type='C', scale=1){
+  const atom = createAtom(type, scale);
+  atom.group.position.copy(position);
+  atom.group.userData = { id: 'atom'+Date.now() + Math.floor(Math.random()*1000) };
+  scene.add(atom.group);
+  atoms.push(atom);
+  selectAtom(atom);
+  return atom;
+}
+
+function selectAtom(atom){
+  selectedAtom = atom;
+  // highlight selected by adding thin ring around nucleus if wanted
+  // (for simplicity: change emissive on electrons)
+  atoms.forEach(a=>{
+    a.electrons.forEach(e => e.material.emissive.setHex(a===atom ? 0x002244 : 0x001111));
+  });
+}
+
+// remove selected
+function removeSelected(){
+  if (!selectedAtom) return;
+  scene.remove(selectedAtom.group);
+  const idx = atoms.indexOf(selectedAtom);
+  if (idx>=0) atoms.splice(idx,1);
+  selectedAtom = atoms.length? atoms[0] : null;
+  if (selectedAtom) selectAtom(selectedAtom);
+}
+
+// update selected atom type (recreate)
+function replaceSelectedWith(type){
+  if (!selectedAtom) return;
+  const pos = selectedAtom.group.position.clone();
+  const scl = selectedAtom.scale || 1;
+  // remove
+  scene.remove(selectedAtom.group);
+  const idx = atoms.indexOf(selectedAtom);
+  if (idx>=0) atoms.splice(idx,1);
+  // add new
+  const newAtom = createAtom(type, scl);
+  newAtom.group.position.copy(pos);
+  newAtom.group.userData = { id: 'atom'+Date.now() };
+  scene.add(newAtom.group);
+  atoms.splice(idx,0,newAtom);
+  selectAtom(newAtom);
+}
+
+// ---------- ANIMATION ----------
+function animateElectrons(delta){
+  atoms.forEach(atom=>{
+    atom.electrons.forEach(e=>{
+      const o = e.userData.orbit;
+      o.phase += o.speed * delta * 0.7;
+      // apply tilt by rotating position in a plane rotated around X axis
+      const x = Math.cos(o.angle + o.phase) * o.radius;
+      const z = Math.sin(o.angle + o.phase) * o.radius;
+      // apply tilt
+      const y = Math.sin(o.tilt) * (o.radius * 0.12);
+      e.position.set(x, y, z);
+      // optional: spin electron
+      e.rotation.y += 4 * delta;
+    });
+  });
+}
+
+// ---------- HIT TEST / AR SESSION ----------
+let xrSession = null;
+let hitTestSource = null;
+let localRefSpace = null;
+async function startARSession(){
+  if (!navigator.xr || !navigator.xr.isSessionSupported) {
+    alert('Peramban ini tidak mendukung WebXR. Mode AR tidak tersedia.');
+    return;
+  }
+  const supported = await navigator.xr.isSessionSupported('immersive-ar');
+  if (!supported) {
+    alert('Perangkat/peramban tidak mendukung immersive-ar.');
+    return;
+  }
+  const session = await navigator.xr.requestSession('immersive-ar', { requiredFeatures: ['hit-test', 'local-floor'] });
+  xrSession = session;
+  renderer.xr.enabled = true;
+  await renderer.xr.setSession(session);
+  localRefSpace = await session.requestReferenceSpace('local');
+  const viewerSpace = await session.requestReferenceSpace('viewer');
+  hitTestSource = await session.requestHitTestSource({ space: viewerSpace });
+  session.addEventListener('end', ()=> {
+    xrSession = null;
+    hitTestSource = null;
+    reticle.visible = false;
+    renderer.xr.enabled = false;
+    renderer.setAnimationLoop(render); // continue rendering in non-ar mode
+  });
+  renderer.setAnimationLoop(render);
+}
+
+// ---------- RENDER LOOP ----------
+let lastTime = performance.now()/1000;
+renderer.setAnimationLoop(render);
+function render(time, xrFrame){
+  const now = time ? time/1000 : performance.now()/1000;
+  const delta = Math.min(0.05, now - lastTime);
+  lastTime = now;
+
+  // hit-test when AR active
+  if (xrFrame && hitTestSource && renderer.xr.getReferenceSpace) {
+    const ref = renderer.xr.getReferenceSpace();
+    const results = xrFrame.getHitTestResults(hitTestSource);
+    if (results.length > 0) {
+      const pose = results[0].getPose(ref);
+      reticle.visible = true;
+      reticle.matrix.fromArray(pose.transform.matrix);
+    } else {
+      reticle.visible = false;
+    }
+  }
+
+  animateElectrons(delta);
+  controls.update();
+  renderer.render(scene, camera);
+}
+
+// ---------- INTERACTION (desktop & AR placement) ----------
+const raycaster = new THREE.Raycaster();
+const mouse = new THREE.Vector2();
+let dragging = null;
+
+renderer.domElement.addEventListener('pointerdown', (ev)=>{
+  if (xrSession) return; // in AR, use touch events (handled separately)
+  mouse.x = (ev.clientX / innerWidth) * 2 - 1;
+  mouse.y = -(ev.clientY / innerHeight) * 2 + 1;
+  raycaster.setFromCamera(mouse, camera);
+  const pickable = [];
+  atoms.forEach(a => pickable.push(...a.group.children));
+  const hits = raycaster.intersectObjects(pickable, true);
+  if (hits.length>0) {
+    // find which atom contains that object
+    const obj = hits[0].object;
+    const atom = atoms.find(a => a.group.children.includes(obj) || a.group === obj.parent);
+    if (atom) selectAtom(atom);
+    // start dragging (move whole group along plane y=0)
+    dragging = { atom: atom, offset: new THREE.Vector3().subVectors(atom.group.position, hits[0].point) };
+  } else {
+    // click on empty space -> deselect or place new atom at plane intersection
+    const plane = new THREE.Plane(new THREE.Vector3(0,1,0), 0);
+    const intersect = new THREE.Vector3();
+    raycaster.ray.intersectPlane(plane, intersect);
+    if (intersect) {
+      // place a new atom of selected type
+      const type = document.getElementById('atomType').value;
+      addAtomAt(intersect, type, parseFloat(document.getElementById('scaleRange').value));
+    }
+  }
+});
+
+renderer.domElement.addEventListener('pointermove', (ev)=>{
+  if (!dragging) return;
+  mouse.x = (ev.clientX / innerWidth) * 2 - 1;
+  mouse.y = -(ev.clientY / innerHeight) * 2 + 1;
+  raycaster.setFromCamera(mouse, camera);
+  const plane = new THREE.Plane(new THREE.Vector3(0,1,0), 0);
+  const intersect = new THREE.Vector3();
+  raycaster.ray.intersectPlane(plane, intersect);
+  if (intersect){
+    dragging.atom.group.position.copy(intersect.clone().add(dragging.offset));
+  }
+});
+
+renderer.domElement.addEventListener('pointerup', ()=>{ dragging = null; });
+
+// Touch events in AR: place selected atom at reticle position when user taps
+renderer.domElement.addEventListener('touchstart', (ev)=>{
+  if (!reticle.visible) return;
+  // place or move selected atom to reticle
+  const pos = new THREE.Vector3().setFromMatrixPosition(reticle.matrix);
+  if (!selectedAtom) {
+    const type = document.getElementById('atomType').value;
+    addAtomAt(pos, type, parseFloat(document.getElementById('scaleRange').value));
+  } else {
+    selectedAtom.group.position.copy(pos);
+  }
+});
+
+// ---------- UI HOOKS ----------
+document.getElementById('startAR').addEventListener('click', async ()=>{
+  await startARSession();
+});
+
+document.getElementById('place').addEventListener('click', ()=>{
+  // place at reticle if visible, else at origin in front of camera
+  let pos = new THREE.Vector3(0,0, -0.5);
+  if (reticle.visible) pos = new THREE.Vector3().setFromMatrixPosition(reticle.matrix);
+  else {
+    // in non-AR preview, place in front of camera
+    const v = new THREE.Vector3(0,0,-0.6).applyQuaternion(camera.quaternion).add(camera.position);
+    pos = v;
+  }
+  const type = document.getElementById('atomType').value;
+  addAtomAt(pos, type, parseFloat(document.getElementById('scaleRange').value));
+});
+
+document.getElementById('remove').addEventListener('click', removeSelected);
+
+document.getElementById('atomType').addEventListener('change', (e)=>{
+  // if an atom selected, replace it with new type
+  if (selectedAtom) replaceSelectedWith(e.target.value);
+});
+
+document.getElementById('scaleRange').addEventListener('input', (e)=>{
+  const v = parseFloat(e.target.value);
+  document.getElementById('scaleLabel').textContent = v.toFixed(1);
+  if (selectedAtom){
+    // rescale selected atom (rebuild for simplicity)
+    const pos = selectedAtom.group.position.clone();
+    const idx = atoms.indexOf(selectedAtom);
+    scene.remove(selectedAtom.group);
+    if (idx>=0) atoms.splice(idx,1);
+    const newAtom = createAtom(selectedAtom.type || document.getElementById('atomType').value, v);
+    newAtom.group.position.copy(pos);
+    scene.add(newAtom.group);
+    atoms.splice(idx,0,newAtom);
+    selectAtom(newAtom);
+  }
+});
+
+document.getElementById('reset').addEventListener('click', ()=>{
+  atoms.forEach(a=>scene.remove(a.group));
+  atoms.length = 0;
+  selectedAtom = null;
+  // add default atom
+  addAtomAt(new THREE.Vector3(0,0, -0.5), 'C', 1);
+});
+
+// initial atom for preview
+addAtomAt(new THREE.Vector3(0,0, -0.5), 'C', 1);
+
+// ---------- resize ----------
+window.addEventListener('resize', ()=>{
+  camera.aspect = innerWidth/innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+
+</script>
+</body>
+</html>
